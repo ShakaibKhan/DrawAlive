@@ -2,302 +2,250 @@ package main
 
 import (
 	"encoding/json"
+	"encoding/base64"
 	"log"
 	"net/http"
+	"os"
 	"sync"
 	"time"
-	"os"
 	"github.com/gorilla/websocket"
 )
 
+const (
+	boardWidth = 100
+	boardHeight = 100
+	paletteSize = 16
+	cooldown = 5 * time.Second
+	sendBuffer = 256
+	clearTime = 5 * time.Minute
+	const maxArchive = 24
+)
+
 var upgrader = websocket.Upgrader{
-	// allowing all origins rn for development
-	CheckOrigin: func(r *http.Request) bool {
-		return true
-	},
+	CheckOrigin: func(r * http.Request) bool {return true},
 }
 
 type ClientMessage struct {
 	Type string `json:"type"`
-	Room string `json:"room"`
-	Capacity int `json:"capacity"`
 	Payload json.RawMessage `json:"payload"`
 }
 
 type ServerMessage struct {
 	Type string `json:"type"`
-	Room string `json:"room"`
 	Payload interface{} `json:"payload"`
 }
 
-type RoomInfo struct {
-	Name string `json:"name"`
-	Users int `json:"users"`
-	MaxCapacity int `json:"maxCapacity"`
-	ExpiresIn string `json:"expiresIn"`
+type PlacePayload struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+	Colour int `json:"colour"`
 }
 
-type Room struct {
-	Name string
-	MaxCapacity int
-	ExpiresAt time.Time
-	History []string
-	Clients map[*Client]bool
-	mu sync.Mutex
+func buildMsg(msgType string, payload interface{}) []byte {
+	build, _ := json.Marshal(ServerMessage{Type: msgType, Payload: payload})
+	return build
+}
+
+func cooldownMsg(d time.Duration) []byte {
+	return buildMsg("cooldown", map[string]int64{"ms": d.Milliseconds()})
 }
 
 type Client struct {
 	conn *websocket.Conn
-	room string
 	send chan []byte
+	lastPlace time.Time
 }
 
-
 type Hub struct {
-	rooms map[string]*Room
-	messages chan ClientMessage
-	register chan *Client
-	unregister chan *Client
 	mu sync.Mutex
+	pixels []byte
+	clients map[*Client]struct{}
+	nextClear time.Time
+}
+
+type Archive struct {
+	Data string `json:"data"`
+	At int64 `json:"at"`
 }
 
 func newHub() *Hub {
-	newHub := &Hub{
-		rooms: make(map[string]*Room),
-		messages: make(chan ClientMessage),
-		register: make(chan *Client),
-		unregister: make(chan *Client),
-	}
-	go newHub.cleanupRoutine()
-	return newHub
-}
-
-func (h *Hub) cleanupRoutine() {
-	ticker := time.NewTicker(1 * time.Minute)
-	for range ticker.C {
-		h.mu.Lock()
-		now := time.Now()
-
-		var expiredRooms []string
-		for name, room := range h.rooms {
-			if now.After(room.ExpiresAt) {
-				expiredRooms = append(expiredRooms, name)
-			}
-		}
-
-		h.mu.Unlock()
-
-		for _, name := range expiredRooms {
-			h.mu.Lock()
-			room := h.rooms[name]
-			if room == nil {
-				h.mu.Unlock()
-				continue
-			}
-
-			delete(h.rooms, name)
-			h.mu.Unlock()
-
-			room.mu.Lock()
-			log.Printf("Room '%s' expired and was deleted.", name)
-
-			for client := range room.Clients {
-				close(client.send)
-				client.conn.Close()
-			}
-			room.mu.Unlock()
-		}
+	return &Hub{
+		pixels: make([]byte, boardWidth* boardHeight),
+		clients: make(map[*Client]struct{}),
+		nextClear: time.Now().Add(clearTime),
 	}
 }
 
-func (h *Hub) run() {
-	for {
+func (h *Hub) add(c *Client) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.clients[c] = struct{}{}
+	c.send <- buildMsg("snapshot", map[string]interface{} {
+		"width": boardWidth,
+		"height": boardHeight,
+		"data": base64.StdEncoding.EncodeToString(h.pixels),
+		"clearsInMs": time.Until(h.nextClear).Milliseconds(),
+	})
+}
+
+func (h * Hub) remove(c *Client) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.clients[c]; ok {
+		delete(h.clients, c)
+
+		close(c.send)
+	}
+}
+
+func (h *Hub) sendTo(c *Client, msg []byte) {
+	h.mu.Lock()
+
+	defer h.mu.Unlock()
+
+	if _, ok := h.clients[c]; !ok {
+		return
+	}
+
+	select {
+	case c.send <- msg:
+	default:
+		delete(h.clients, c)
+		close(c.send)
+	}
+}
+
+func (h* Hub) place(p PlacePayload) {
+	msg := buildMsg("pixel", p)
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pixels[p.Y*boardWidth + p.X] = byte(p.Colour)
+
+	for c:= range h.clients {
 		select {
-		case client  := <- h.register:
-			h.mu.Lock()
-			room := h.rooms[client.room]
-			if room == nil {
-				h.mu.Unlock()
-				client.send <- h.buildServerMsg("error", client.room, map[string]string{"message": "Room does not exist"})
-				close(client.send)
-				client.conn.Close()
-				continue
-			}
-
-			room.mu.Lock()
-			if len(room.Clients) >= room.MaxCapacity {
-				room.mu.Unlock()
-				h.mu.Unlock()
-				client.send <- h.buildServerMsg("room_full", client.room, nil)
-				close(client.send)
-				client.conn.Close()
-				continue
-			}
-
-			room.Clients[client] = true
-			historyCopy := make([]string, len(room.History))
-			copy(historyCopy, room.History)
-			room.mu.Unlock()
-			h.mu.Unlock()
-
-			client.send <- h.buildServerMsg("room_state", client.room, map[string]interface{}{"history": historyCopy})
-		
-		case client := <-h.unregister:
-			h.mu.Lock()
-			if room, ok := h.rooms[client.room]; ok {
-				room.mu.Lock()
-				delete(room.Clients, client)
-				room.mu.Unlock()
-				close(client.send)
-			}
-			h.mu.Unlock()
-		
-		case message := <-h.messages:
-			h.mu.Lock()
-			room := h.rooms[message.Room]
-			h.mu.Unlock()
-
-			if room == nil {
-				continue
-			}
-
-			if message.Type == "draw" {
-				room.mu.Lock()
-				room.History = append(room.History, string(message.Payload))
-
-				var clientsToRemove []*Client
-				for client := range room.Clients {
-					select {
-					case client.send <- h.buildServerMsg("draw_update", message.Room, message.Payload):
-					default:
-						clientsToRemove = append(clientsToRemove, client)
-					}
-				}
-
-				for _, client := range clientsToRemove {
-					close(client.send)
-					delete(room.Clients, client)
-				}
-
-				room.mu.Unlock()
-			}
+		case c.send <- msg:
+		default: 
+			delete(h.clients, c)
+			close(c.send)
 		}
 	}
 }
 
-func (h *Hub) buildServerMsg(msgType, room string, payload interface{}) []byte {
-	msg := ServerMessage{Type: msgType, Room: room, Payload: payload}
-	b, _ := json.Marshal(msg)
-	return b
-}
-
-func (h *Hub) handleListRooms(client *Client) {
+func (h* Hub) clear() {
 	h.mu.Lock()
-	var rooms []RoomInfo
-	for _, room := range h.rooms {
-		room.mu.Lock()
-		rooms = append(rooms, RoomInfo{
-			Name: room.Name,
-			Users: len(room.Clients),
-			MaxCapacity: room.MaxCapacity,
-			ExpiresIn: time.Until(room.ExpiresAt).Round(time.Minute).String(),
-		})
-		room.mu.Unlock()
-	}
-	h.mu.Unlock()
+	defer h.mu.Unlock()
 
-	client.send <- h.buildServerMsg("room_list", "", map[string]interface{}{"rooms": rooms})
+	for i := range h.pixels {
+		h.pixels[i] = 0
+	}
+
+	h.nextClear = time.Now().Add(clearTime)
+
+	msg := buildMsg("clear", map[string]int64{"ms": clearTime.Milliseconds()})
+
+	for c := range h.clients {
+		select {
+		case c.send <- msg:
+		default:
+			delete(h.clients, c)
+			close(c.send)
+		}
+	}
 }
 
-func (h* Hub) handleCreateRoom(client *Client, msg ClientMessage) {
-	if msg.Room == "" || msg.Capacity <= 0 {
-		client.send <- h.buildServerMsg("error", "", map[string]string{"message": "Invalid room name or capacity"})
-		return
+func (h *Hub) clearLoop() {
+	ticker := time.NewTicker(clearTime)
+	defer ticker.Stop()
+	for range ticker.C {
+		h.clear()
 	}
-
-	h.mu.Lock()
-	if _, exists := h.rooms[msg.Room]; exists {
-		h.mu.Unlock()
-		client.send <- h.buildServerMsg("error", msg.Room, map[string]string{"message": "Room already exists"})
-		return
-	}
-
-	newRoom := &Room{
-		Name: msg.Room,
-		MaxCapacity: msg.Capacity,
-		ExpiresAt: time.Now().Add(1 * time.Hour),
-		History: []string{},
-		Clients: make(map[*Client]bool),
-	}
-	
-	h.rooms[msg.Room] = newRoom
-	h.mu.Unlock()
-
-	client.room = msg.Room
-	h.register <- client
 }
 
-func handleConnections(hub *Hub, w http.ResponseWriter, r *http.Request) {
-	connection, err := upgrader.Upgrade(w, r, nil)
+func (c *Client) writePump() {
+	defer c.conn.Close()
+
+	for msg := range c.send {
+		c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+
+		if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+			return
+		}
+	}
+}
+
+func (c *Client) readPump(h *Hub) {
+	defer func() {
+		h.remove(c)
+		c.conn.Close()
+	}()
+
+	c.conn.SetReadLimit(512)
+
+	for {
+		_, data, err := c.conn.ReadMessage()
+
+		if err != nil {
+			return
+		}
+
+		var msg ClientMessage
+		if json.Unmarshal(data, &msg) != nil || msg.Type != "place" {
+			continue
+		}
+
+		var p PlacePayload
+		if json.Unmarshal(msg.Payload, &p) != nil {
+			continue
+		}
+
+		if p.X < 0 || p.X >= boardWidth || p.Y < 0 || p.Y >= boardHeight || p.Colour < 0 || p.Colour >= paletteSize {
+			continue
+		}
+
+		if wait := time.Until(c.lastPlace.Add(cooldown)); wait > 0 {
+			h.sendTo(c, cooldownMsg(wait))
+			continue
+		}
+
+		c.lastPlace = time.Now()
+
+		h.place(p)
+		h.sendTo(c, cooldownMsg(cooldown))
+	}
+}
+
+func serveSocket(h *Hub, w http.ResponseWriter, r *http.Request) {
+
+	con, err := upgrader.Upgrade(w, r, nil)
+
 	if err != nil {
 		log.Println(err)
 		return
 	}
 
-	client := &Client{conn: connection, room: "lobby", send: make(chan []byte, 256)}
-
-	go func() {
-		defer func() {
-			if client.room != "lobby" {
-				hub.unregister <- client
-			}
-			connection.Close()
-		}()
-
-		for {
-			_, messageBytes, err := connection.ReadMessage()
-			if err != nil {
-				break
-			}
-			var msg ClientMessage
-			if err := json.Unmarshal(messageBytes, &msg); err != nil {
-				continue
-			}
-
-			switch msg.Type {
-			case "get_rooms":
-				hub.handleListRooms(client)
-			case "create_room":
-				hub.handleCreateRoom(client, msg)
-			case "join_room":
-				client.room = msg.Room
-				hub.register <- client
-			case "draw":
-				hub.messages <- msg
-			}
-		}
-	}()
-
-	go func() {
-		for messageBytes := range client.send {
-			connection.WriteMessage(websocket.TextMessage, messageBytes)
-		}
-	}()
+	c := &Client{conn: con, send: make(chan []byte, sendBuffer)}
+	h.add(c)
+	go c.writePump()
+	c.readPump(h)
 }
 
 func main() {
 	port := os.Getenv("PORT")
+
 	if port == "" {
 		port = "8080"
 	}
+
 	hub := newHub()
+	go hub.clearLoop()
 
-	go hub.run()
-
-	http.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
-		handleConnections(hub, w, r)
+	http.HandleFunc("/ws", func(w http.ResponseWriter, r * http.Request) {
+		serveSocket(hub, w, r)
 	})
 
-	log.Println("Message Server on port %s", port)
+	log.Printf("Socket server listening on port %s", port)
 	log.Fatal(http.ListenAndServe(":"+port, nil))
 }
+
